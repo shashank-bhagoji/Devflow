@@ -1,0 +1,149 @@
+name: DevFlow CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main", "develop" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  test-backend:
+    name: Backend Test & Lint
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: devflow_user
+          POSTGRES_PASSWORD: devflow_test_password
+          POSTGRES_DB: devflow_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: backend/package.json
+
+      - name: Install Backend Dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Prisma Client Generate
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://devflow_user:devflow_test_password@localhost:5432/devflow_test_db?schema=public
+        run: npx prisma generate
+
+      - name: Typecheck / Lint Backend
+        working-directory: backend
+        run: npm run lint
+
+      - name: Apply Prisma Migrations
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://devflow_user:devflow_test_password@localhost:5432/devflow_test_db?schema=public
+        run: npx prisma migrate deploy
+
+      - name: Run Backend Integration & Unit Tests
+        working-directory: backend
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://devflow_user:devflow_test_password@localhost:5432/devflow_test_db?schema=public
+          JWT_SECRET: devflow-ci-jwt-secret-token
+          JWT_REFRESH_SECRET: devflow-ci-jwt-refresh-secret-token
+          REDIS_URL: redis://localhost:6379
+        run: npm test
+
+  test-frontend:
+    name: Frontend Build & Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: frontend/package.json
+
+      - name: Install Frontend Dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: TypeScript Check & Build
+        working-directory: frontend
+        run: npm run build
+
+  deploy-to-aws:
+    name: Deploy to AWS EC2 via Docker
+    needs: [test-backend, test-frontend]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push Docker images
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/devflow-backend:$IMAGE_TAG ./backend
+          docker build --build-arg VITE_API_URL="" -t $ECR_REGISTRY/devflow-frontend:$IMAGE_TAG ./frontend
+          docker push $ECR_REGISTRY/devflow-backend:$IMAGE_TAG
+          docker push $ECR_REGISTRY/devflow-frontend:$IMAGE_TAG
+
+      - name: Deploy on AWS EC2
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+          AWS_REGION: us-east-1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: ECR_REGISTRY,IMAGE_TAG,AWS_REGION
+          script: |
+            cd /opt/devflow
+            git pull origin main
+            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+            ECR_REGISTRY="$ECR_REGISTRY" IMAGE_TAG="$IMAGE_TAG" docker compose pull backend frontend
+            ECR_REGISTRY="$ECR_REGISTRY" IMAGE_TAG="$IMAGE_TAG" docker compose up -d --remove-orphans
+            curl -f http://localhost/health
