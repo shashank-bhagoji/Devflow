@@ -58,6 +58,16 @@ if (process.env.NODE_ENV !== 'test') {
 // Global API rate limiting
 app.use('/api', apiLimiter);
 
+// Root service status endpoint
+app.get('/', (_req, res) => {
+  res.status(200).json({
+    success: true,
+    service: 'DevFlow API',
+    status: 'running',
+    health: '/health',
+  });
+});
+
 // Health & readiness endpoint (checks PostgreSQL and Redis/cache status)
 app.get('/health', async (_req, res) => {
   let dbHealthy = false;
