@@ -1,6 +1,8 @@
 # 1. Base stage with Node.js
 FROM node:22-alpine AS builder
 
+RUN apk add --no-cache openssl
+
 WORKDIR /app
 
 # Install all dependencies (including Prisma CLI for generate & build)
@@ -16,6 +18,8 @@ RUN npm run build
 
 # 2. Production runtime stage
 FROM node:22-alpine AS runner
+
+RUN apk add --no-cache openssl
 
 WORKDIR /app
 
